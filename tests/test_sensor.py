@@ -278,7 +278,9 @@ def test_next_pass_sensor_without_upcoming_trains():
 
 @pytest.mark.unit
 def test_nearest_train_sensor():
-    vehicle = VehiclePosition("t", "SCO", "13:59 Kiama to Bondi Junction", -34.31, 150.92, LINE_NOW - timedelta(seconds=45))
+    # Timestamp relative to now, not LINE_NOW: slow tests (e.g. live API ones) can run before this one
+    seen = datetime.now(timezone.utc) - timedelta(seconds=45)
+    vehicle = VehiclePosition("t", "SCO", "13:59 Kiama to Bondi Junction", -34.31, 150.92, seen)
     sensor = NearestTrainSensor(home_coordinator(nearest=NearbyTrain(vehicle, 812.4)), "entry", "Home")
 
     assert sensor.native_value == 812

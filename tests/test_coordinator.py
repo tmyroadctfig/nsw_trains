@@ -19,7 +19,8 @@ from custom_components.nsw_trains.const import (
     CONF_STOP_ID,
 )
 from custom_components.nsw_trains.coordinator import (
-    AUTH_FAILURES_BEFORE_REAUTH,
+    AUTH_REJECTED_BEFORE_REAUTH,
+    AUTH_RETRY_INTERVAL,
     RATE_LIMIT_BACKOFF,
     HomeCoordinator,
     LineCoordinator,
@@ -79,31 +80,122 @@ async def test_rejected_api_key_starts_reauth():
         await coordinator._async_update_data()
 
 
-@pytest.mark.unit
-async def test_rejected_key_after_working_retries_before_reauth():
-    """TfNSW sometimes rejects a good key for a request or two; only a key that keeps failing needs reauth."""
-    coordinator, client = make_coordinator()
-    await coordinator._async_update_data()
-    client.async_get_departures.side_effect = InvalidApiKey("nope")
+class FakeClock:
+    """Monotonic clock the tests can advance."""
 
-    for _ in range(AUTH_FAILURES_BEFORE_REAUTH - 1):
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, delta):
+        self.now += delta.total_seconds()
+
+
+async def working_coordinator():
+    """A coordinator whose key has worked once, then starts being rejected."""
+    coordinator, client = make_coordinator()
+    clock = FakeClock()
+    coordinator._clock = clock
+    await coordinator._async_update_data()
+    client.async_get_departures.side_effect = InvalidApiKey("API key rejected (401)")
+    return coordinator, client, clock
+
+
+@pytest.mark.unit
+async def test_rejected_key_after_working_retries_every_few_minutes():
+    """TfNSW sometimes rejects a good key for a while; retry slowly instead of asking for a new key."""
+    coordinator, _, _ = await working_coordinator()
+
+    with pytest.raises(UpdateFailed) as err:
+        await coordinator._async_update_data()
+
+    assert err.value.retry_after == AUTH_RETRY_INTERVAL.total_seconds()
+    assert "retrying in 300s" in str(err.value)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("poll", [timedelta(seconds=30), timedelta(seconds=60)])
+async def test_burst_of_rejections_does_not_start_reauth(poll):
+    """17 Dec 2026: TfNSW returned 401 for several minutes for a good key. Three failed polls used to start reauth,
+    which stopped all updates until the user reloaded the entries two days later."""
+    coordinator, _, clock = await working_coordinator()
+
+    for _ in range(10):
         with pytest.raises(UpdateFailed):
             await coordinator._async_update_data()
+        clock.advance(poll)
+
+
+@pytest.mark.unit
+async def test_key_rejected_for_an_hour_starts_reauth():
+    coordinator, _, clock = await working_coordinator()
+
+    while True:
+        with pytest.raises((UpdateFailed, ConfigEntryAuthFailed)) as err:
+            await coordinator._async_update_data()
+        if isinstance(err.value, ConfigEntryAuthFailed):
+            break
+        clock.advance(AUTH_RETRY_INTERVAL)
+
+    # Rejections started at the first failure, so reauth comes once they have lasted the whole window
+    assert err.value.__class__ is ConfigEntryAuthFailed
+    assert "rejected for 60 minutes" in str(err.value)
+
+
+@pytest.mark.unit
+async def test_reauth_not_before_the_window_ends():
+    coordinator, _, clock = await working_coordinator()
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+
+    clock.advance(AUTH_REJECTED_BEFORE_REAUTH - timedelta(seconds=1))
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+
+    clock.advance(timedelta(seconds=1))
     with pytest.raises(ConfigEntryAuthFailed):
         await coordinator._async_update_data()
 
 
 @pytest.mark.unit
-async def test_success_resets_rejected_key_count():
-    coordinator, client = make_coordinator()
+async def test_success_restarts_the_window():
+    coordinator, client, clock = await working_coordinator()
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+
+    clock.advance(timedelta(minutes=50))
+    client.async_get_departures.side_effect = None
     await coordinator._async_update_data()
 
-    for _ in range(3):
-        client.async_get_departures.side_effect = InvalidApiKey("nope")
-        for _ in range(AUTH_FAILURES_BEFORE_REAUTH - 1):
-            with pytest.raises(UpdateFailed):
-                await coordinator._async_update_data()
-        client.async_get_departures.side_effect = None
+    client.async_get_departures.side_effect = InvalidApiKey("nope")
+    clock.advance(timedelta(minutes=50))
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+    clock.advance(AUTH_REJECTED_BEFORE_REAUTH - timedelta(seconds=1))
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+    clock.advance(timedelta(seconds=1))
+    with pytest.raises(ConfigEntryAuthFailed):
+        await coordinator._async_update_data()
+
+
+@pytest.mark.unit
+async def test_other_errors_do_not_end_a_run_of_rejections():
+    """Only a successful update shows the key works again."""
+    coordinator, client, clock = await working_coordinator()
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+
+    client.async_get_departures.side_effect = TransportNswError("down")
+    clock.advance(timedelta(minutes=30))
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+
+    client.async_get_departures.side_effect = InvalidApiKey("nope")
+    clock.advance(timedelta(minutes=30))
+    with pytest.raises(ConfigEntryAuthFailed):
         await coordinator._async_update_data()
 
 

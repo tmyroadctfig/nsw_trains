@@ -1,6 +1,8 @@
 """Coordinators poll the API for one config entry and share the result with that entry's entities."""
 
 import logging
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, TypeVar
@@ -44,9 +46,12 @@ DEPARTURES_MAX_AGE = timedelta(seconds=60)
 DEPARTURES_LOOKBACK = timedelta(minutes=15)
 
 
-# TfNSW occasionally rejects a good key for a request or two (seen on the GTFS-realtime feeds), so a key that has
-# worked must be rejected this many updates in a row before asking the user for a new one.
-AUTH_FAILURES_BEFORE_REAUTH = 3
+# TfNSW sometimes rejects a good key with 401 for a while: seen for a request or two on the GTFS-realtime feeds, and on
+# 17 Dec 2026 for several minutes across all endpoints. Once ConfigEntryAuthFailed is raised HA stops refreshing until
+# the user acts, so a key that has worked must keep being rejected for this long before asking for a new one.
+AUTH_REJECTED_BEFORE_REAUTH = timedelta(hours=1)
+# While a working key is being rejected, retry this often rather than every poll.
+AUTH_RETRY_INTERVAL = timedelta(minutes=5)
 # How long to wait after hitting the rate limit or quota, unless the API asks for longer.
 RATE_LIMIT_BACKOFF = timedelta(minutes=2)
 
@@ -54,8 +59,11 @@ RATE_LIMIT_BACKOFF = timedelta(minutes=2)
 class _ApiCoordinator(DataUpdateCoordinator[T]):
     """Maps API errors onto what the coordinator expects; subclasses implement _async_fetch."""
 
-    _auth_failures = 0
     _has_succeeded = False
+    # When the current run of rejected-key responses started (monotonic seconds); None when the key last worked
+    _rejected_since: float | None = None
+    # Monotonic clock; tests replace it to advance time
+    _clock: Callable[[], float] = staticmethod(time.monotonic)
 
     async def _async_fetch(self) -> T:
         raise NotImplementedError
@@ -64,17 +72,27 @@ class _ApiCoordinator(DataUpdateCoordinator[T]):
         try:
             data = await self._async_fetch()
         except InvalidApiKey as err:
-            self._auth_failures += 1
             # A key that has never worked here (setup, or a key changed in reauth) is reported straight away
-            if not self._has_succeeded or self._auth_failures >= AUTH_FAILURES_BEFORE_REAUTH:
+            if not self._has_succeeded:
                 raise ConfigEntryAuthFailed(str(err)) from err
-            raise UpdateFailed(f"{err}; retrying ({self._auth_failures} of {AUTH_FAILURES_BEFORE_REAUTH})") from err
+            now = self._clock()
+            if self._rejected_since is None:
+                self._rejected_since = now
+            rejected_for = now - self._rejected_since
+            if rejected_for >= AUTH_REJECTED_BEFORE_REAUTH.total_seconds():
+                raise ConfigEntryAuthFailed(f"{err}; rejected for {rejected_for / 60:.0f} minutes") from err
+            retry_after = AUTH_RETRY_INTERVAL.total_seconds()
+            raise UpdateFailed(
+                f"{err}; rejected for {rejected_for / 60:.0f} of {AUTH_REJECTED_BEFORE_REAUTH.total_seconds() / 60:.0f} "
+                f"minutes before asking for a new key; retrying in {retry_after:.0f}s",
+                retry_after=retry_after,
+            ) from err
         except RateLimited as err:
             retry_after = max(err.retry_after or 0, RATE_LIMIT_BACKOFF.total_seconds())
             raise UpdateFailed(f"{err}; retrying in {retry_after:.0f}s", retry_after=retry_after) from err
         except TransportNswError as err:
             raise UpdateFailed(str(err)) from err
-        self._auth_failures = 0
+        self._rejected_since = None
         self._has_succeeded = True
         return data
 
